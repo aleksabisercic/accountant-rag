@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 MODEL = CONFIG["agent"]["model"]
 MAX_ROUNDS = CONFIG["agent"]["max_tool_rounds"]
 MAX_TOKENS = CONFIG["agent"].get("max_tokens", 8192)
-# low | medium | high | xhigh | max. Unset = API default (high).
+# low | medium | high | xhigh | max. Unset = API default (medium on Sonnet 5.6).
 EFFORT = CONFIG["agent"].get("effort")
 SYSTEM_PROMPT_PATH = Path(__file__).resolve().parent.parent / "prompts" / "system.txt"
 
