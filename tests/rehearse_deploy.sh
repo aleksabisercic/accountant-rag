@@ -11,8 +11,9 @@ set -euo pipefail
 if [ $# -eq 0 ]; then
   pids=() status=0 port=18080
   for group in swap unhealthy history refusals; do
-    REHEARSAL_PORT=$((port++)) "$0" "$group" &
+    REHEARSAL_PORT=$port "$0" "$group" &
     pids+=($!)
+    port=$((port + 1))
   done
   for pid in "${pids[@]}"; do wait "$pid" || status=1; done
   exit $status
@@ -104,7 +105,8 @@ v1=$(commit ok v1)
 git clone -q "$work/origin" "$app"
 echo TOKEN=x >"$app/.env"
 echo LIVE-ACL >"$app/data/acl.json"
-(cd "$app" && docker compose up -d --build) >/dev/null 2>&1
+(cd "$app" && docker compose up -d --build) >"$work/setup" 2>&1 \
+  || { echo "FAIL  $group: setup"; cat "$work/setup"; exit 1; }
 
 case "$group" in
 swap)
@@ -143,3 +145,4 @@ refusals)
 esac
 
 if [ "$fails" != 0 ]; then echo "$group: $fails scenario(s) failed"; exit 1; fi
+echo "$group: all passed"
