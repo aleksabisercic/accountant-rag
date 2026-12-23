@@ -4,6 +4,7 @@ import signal
 import time
 from aiohttp import web
 from aiohttp.http_exceptions import HttpProcessingError
+from telegram import Update
 
 from src.analytics import init_db
 from src.qdrant_keepalive import keep_alive_loop
@@ -107,7 +108,12 @@ def main() -> None:
     signal.signal(signal.SIGTERM, _signal_handler)
 
     try:
-        app.run_polling(close_loop=False)
+        # Handlers read update.message, which edited messages and channel posts
+        # lack — an edited admin command would run, then crash without a reply.
+        app.run_polling(
+            close_loop=False,
+            allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY],
+        )
     except SystemExit:
         pass
     finally:
