@@ -59,6 +59,21 @@ async def test_same_chat_runs_one_at_a_time_in_order():
     assert log == ["start 0", "end 0", "start 1", "end 1", "start 2", "end 2"]
 
 
+async def test_backlog_in_one_chat_does_not_block_another_chat():
+    processor = PerChatUpdateProcessor(telegram_handler._MAX_CONCURRENT_UPDATES)
+    release = asyncio.Event()
+    backlog = [
+        asyncio.create_task(processor.process_update(_update(1), release.wait()))
+        for _ in range(1000)
+    ]
+    await _settle()
+
+    await asyncio.wait_for(processor.process_update(_update(2), asyncio.sleep(0)), _TIMEOUT)
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*backlog), _TIMEOUT)
+
+
 async def test_failed_update_releases_its_chat():
     processor = PerChatUpdateProcessor(10)
 

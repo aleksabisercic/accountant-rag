@@ -58,15 +58,23 @@ _MAX_PDF_SIZE_MB = CONFIG["telegram"].get("max_pdf_size_mb", 20)
 _PAGE_WARN_THRESHOLD = 35
 _MAX_CHUNKS = 600
 _INACTIVE_TTL_S = CONFIG["telegram"].get("inactive_ttl_minutes", 60) * 60  # seconds
-# Updates in flight, including those waiting for their chat's turn. Generous on
-# purpose: expensive work has its own limits (_agent_slots, _upload_lock).
-_MAX_CONCURRENT_UPDATES = 256
+# Updates in flight, including those waiting for their chat's turn. Effectively
+# unlimited: with a reachable cap, one chat's backlog would block every other
+# chat. Expensive work has its own limits (_agent_slots, _upload_lock).
+_MAX_CONCURRENT_UPDATES = 100_000
 
 # Confidence sentinel emitted by the LLM at end of every response.
 # Stripped before sending to user; system appends the matching disclaimer below.
 # [CONF:LOW] and [CONF:NONE] both drive escalation notifications to admins.
 _CONF_PATTERN = re.compile(r"\[CONF:(HIGH|MED|LOW|NONE|NA)\]\s*$", re.IGNORECASE)
 _ESCALATE_LEVELS = frozenset({"LOW", "NONE"})
+
+# Tool annotation appended to assistant turns in _chat_history. The model sees it
+# there and may copy it into a reply, where it would name web_search to the user.
+_TOOLS_NOTE = "[Korišćeni alati: {}]"
+_TOOLS_NOTE_PATTERN = re.compile(r"\s*\[Korišćeni alati:[^\]]*\]")
+
+_EMPTY_ANSWER = "Nemam odgovor na ovo pitanje. Pokušajte da ga preformulišete."
 
 # Progress statuses shown (and edited in place) while the agent works.
 # Client constraint: wording must never reveal internet/web usage —
@@ -618,18 +626,24 @@ def _format_sources(sources: list[Source]) -> str:
     return "\n\n" + "\n".join(lines) if lines else ""
 
 
+def _html_to_plain(text: str) -> str:
+    """Drop the tags _md_to_html generates and unescape the rest."""
+    return html.unescape(re.sub(r"</?[a-z][^>]*>", "", text))
+
+
 async def _send_long(update: Update, text: str, sources_html: str = "") -> None:
     text = _md_to_html(text) + sources_html
     if not text.strip():
         # reply_text("") raises — e.g. a response that was only a [CONF:*] marker
-        text = "Nemam odgovor na ovo pitanje. Pokušajte da ga preformulišete."
+        text = _EMPTY_ANSWER
     limit = 4096
     chunks = _split_html(text, limit)
     for chunk in chunks:
         try:
             await update.message.reply_text(chunk, parse_mode=ParseMode.HTML)
         except Exception:
-            await update.message.reply_text(chunk)
+            # Overlapping markdown (***x***) converts to HTML Telegram rejects
+            await update.message.reply_text(_html_to_plain(chunk))
 
 
 def _split_html(text: str, limit: int) -> list[str]:
@@ -1144,12 +1158,15 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         async with _agent_slots:
             result: AgentResponse = await agent_run(messages, on_progress=on_progress)
 
-        reply, conf_level = _apply_disclaimer(result.text)
-        clean_text = _strip_sentinel(result.text)
+        answer = _TOOLS_NOTE_PATTERN.sub("", result.text)
+        reply, conf_level = _apply_disclaimer(answer)
+        clean_text = _strip_sentinel(answer)
 
-        history_text = clean_text
+        # The API rejects a history containing an empty turn — without the
+        # fallback, a marker-only reply would fail every call until /clear.
+        history_text = clean_text or _EMPTY_ANSWER
         if result.tools_used:
-            history_text += f"\n\n[Korišćeni alati: {', '.join(result.tools_used)}]"
+            history_text += "\n\n" + _TOOLS_NOTE.format(", ".join(result.tools_used))
         _chat_history[chat_id].append({"role": "assistant", "content": history_text})
 
         elapsed = time.monotonic() - t0
