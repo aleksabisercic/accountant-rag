@@ -30,6 +30,7 @@ image="rehearsal-$$-bot"
 cleanup() {
   (cd "$app" && docker compose down -t 1) >/dev/null 2>&1 || true
   docker images --format '{{.Repository}}:{{.Tag}}' "$image" | xargs -r docker rmi -f >/dev/null 2>&1 || true
+  docker image prune --force --filter "label=mari-mar-deploy=$image" >/dev/null 2>&1 || true
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -130,6 +131,10 @@ history)
   expect "commit tracking the ACL refused"  fail v2 "data/acl.json"        "$script" deploy "$tracks_acl"
   expect "manual return to older version"   ok   v1 "live and healthy"     "$script" deploy "$v1"
   expect "recovers forward again"           ok   v2 "live and healthy"     "$script" deploy "$v2"
+  v3=$(commit ok v3)
+  expect "another good commit goes live"    ok   v3 "live and healthy"     "$script" deploy "$v3"
+  unused=$(docker images --quiet --filter dangling=true --filter "label=mari-mar-deploy=$image")
+  [ -z "$unused" ] || { echo "FAIL  superseded images left on disk: $unused"; fails=$((fails + 1)); }
   ;;
 refusals)
   v2=$(commit ok v2)
@@ -138,6 +143,9 @@ refusals)
   expect "shell injection over SSH refused" fail v1 "expected a full"      env SSH_ORIGINAL_COMMAND="deploy \$(touch\${IFS}$work/pwned);id" "$script"
   expect "any other SSH command refused"    fail v1 "usage"                env SSH_ORIGINAL_COMMAND="cat .env" "$script"
   [ ! -e "$work/pwned" ] || { echo "FAIL  injected command ran"; fails=$((fails + 1)); }
+  echo 'TOKEN="SECRET' >"$app/.env"
+  expect "broken .env is not printed"       fail v1 "cannot read"          "$script" deploy "$v2"
+  echo TOKEN=x >"$app/.env"
   echo "# hotfix" >>"$app/bot.py"
   expect "hand edits on server not lost"    fail v1 "edited on the server" "$script" deploy "$v2"
   ;;

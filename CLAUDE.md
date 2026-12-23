@@ -8,7 +8,7 @@ Serbian-language accounting RAG Telegram bot. Claude Sonnet 5 agentic loop (nati
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -c constraints.txt
 
 python bot.py                       # Run Telegram bot (polling mode)
 python ingest.py                    # Ingest PDFs from data/pdfs/ (safe — stops if collection exists)
@@ -18,7 +18,8 @@ python ingest.py /path/to/pdfs      # Ingest from custom dir (combine with --for
 docker-compose build && docker-compose down && docker-compose up -d  # Local dev (v1: down+up avoids ContainerConfig bug)
 docker-compose logs --tail=30       # Check logs
 
-./scripts/deploy.sh                 # Deploy to Hetzner prod: HEAD==origin/main check → ssh git pull → docker compose up -d --build → health verify
+./scripts/deploy.sh [sha]           # Fallback deploy when GitHub Actions is down (normal path: merge to main)
+tests/rehearse_deploy.sh            # Rehearse deploy/rollback against a stand-in bot (needs docker compose v2)
 ./scripts/sync-data.sh acl.json invites.json analytics.db  # Migrate runtime state to prod (.db files: sqlite3.backup + atomic swap, ~5s downtime)
 ssh deploy@178.105.109.233          # Prod server (non-root deploy user; root@ for system admin only)
 ```
@@ -49,7 +50,7 @@ Two entry points: `bot.py` (Telegram bot + health server + Qdrant keepalive) and
 6. Cohere embed-v4.0 (1024 dims, `input_type="search_document"` for indexing, `"search_query"` for queries).
 7. Qdrant upsert with full metadata. COSINE distance. `filename` payload index (KEYWORD) for filtered deletion.
 
-`ingest.py` is **safe by default** — checks `collection_exists()` and stops if the collection is already populated. Pass `--force` to recreate (destructive). Telegram PDF upload replaces via **versioned upsert**: new chunks upsert first tagged with a `uuid` upload version, then `delete_stale_versions()` sweeps old points — a failed upload sweeps its own partial points (`delete_upload_version`) and never destroys the existing document.
+`ingest.py` is **safe by default** — checks `collection_exists()` and stops if the collection is already populated. Pass `--force` to recreate (destructive). Telegram PDF upload replaces via **versioned upsert**: new chunks upsert first tagged with a `uuid` upload version, then `delete_stale_versions()` sweeps old points — a failed upload sweeps its own partial points (`delete_upload_version`) and never destroys the existing document. Consequence: replacing a PDF transiently needs ~2× its storage on the Qdrant free tier; `upload_version` has no payload index (fine at current scale — add KEYWORD index if corpus grows).
 
 ### Vector Store (`src/vector_store.py`)
 - `search()` filters results below `min_score` (config.yaml, default 0.35). Prevents feeding Claude noise from low-relevance chunks.
@@ -77,17 +78,17 @@ Two entry points: `bot.py` (Telegram bot + health server + Qdrant keepalive) and
 - PyMuPDF is not thread-safe: PDF parsing is serialized via `_pdf_parse_lock` while running off the event loop.
 - ACL via `src/acl.py` → `data/acl.json`. `allowed_chat_ids` (empty = allow all), `admin_chat_ids` (PDF upload + /stats + user management).
 - **Bot profile** set at startup via `_post_init`: short description, empty-chat description (registration prompt), and scoped command menus.
-- **Scoped command menus**: `_USER_COMMANDS` (4 commands) shown to all users, `_ADMIN_COMMANDS` (13 commands) shown per-admin via `BotCommandScopeChat`. Refreshed on `/addadmin` (set) and `/removeadmin` (delete, falls back to default). All API failures are non-fatal (warning log, bot continues).
+- **Scoped command menus**: `_USER_COMMANDS` (3 commands) shown to all users, `_ADMIN_COMMANDS` (13 commands) shown per-admin via `BotCommandScopeChat`. Refreshed on `/addadmin` (set) and `/removeadmin` (delete, falls back to default). All API failures are non-fatal (warning log, bot continues).
 - **Onboarding** — three paths, all converging on `acl.add_user()`:
   - **Flow B (invite link, preferred):** admin runs `/invite <name, company>` → bot returns `t.me/<bot>?start=<token>` (7-day, single-use). Client taps link → `invites.consume()` → auto-approved. Admin notified via `_notify_admins_invite_used()`.
   - **Flow A (registration form, fallback):** stranger sends `/start` without token → bot asks name → asks company → `invites.add_registration()` → admins get inline ✅/❌ buttons via `_notify_admins_registration()` + `CallbackQueryHandler`. Approve calls `acl.add_user()`, deny notifies user. One pending per chat_id. Messages during PENDING get "zahtev na čekanju" response. In-memory form state (`_registration_state` dict) evicted after 30 min by `_sweep_inactive()`.
-  - **Manual:** admin runs `/adduser <ID> [name]` directly (existing, unchanged).
+  - **Manual:** admin runs `/adduser <ID> [name]` directly. `/start` shows unauthenticated users their chat ID so they can pass it to an admin. Manual add and invite consumption both call `invites.remove_registration()` so a stale admin approval card can't later "deny" an already-active user.
 - `/clear` — reset chat history. `/adduser`, `/removeuser`, `/users`, `/addadmin`, `/removeadmin` — admin-only. Self-removal as admin blocked.
-- `/dokumenti` — lists indexed PDFs from Qdrant. All users see filenames; admins also see chunk counts. Uses `_split_html` for long lists.
-- `/broadcast <msg>` — admin-only. Rejects messages >4096 chars. Runs via `asyncio.create_task` (non-blocking). Sends to all users+admins (deduplicated), HTML with plain text fallback, `Forbidden` tracked separately. Admin gets interim "⏳" then final summary.
+- `/dokumenti` — lists indexed PDFs from Qdrant with chunk counts (admin-only). Uses `_split_html` for long lists.
+- `/broadcast <msg>` — admin-only. Rejects messages >4096 chars. Runs via `_spawn` (non-blocking). Message body taken from raw `update.message.text` split, NOT `context.args` (which flattens multi-line announcements). Sends to all users+admins (deduplicated), HTML with plain text fallback, `Forbidden` tracked separately. Admin gets interim "⏳" then final summary.
 - Confidence sentinel + disclaimer: every LLM response ends with `[CONF:HIGH|MED|LOW|NONE|NA]` (regex `_CONF_PATTERN`). `_apply_disclaimer()` strips the marker and appends a fixed Mari-Mar disclaimer + `_CONTACT_BLOCK` (phone numbers); `NA` = out-of-scope, no disclaimer. Default fallback when sentinel missing = LOW (cautious posture, logs a warning). `_strip_sentinel()` is used for chat history + analytics so the LLM doesn't anchor on past confidence labels in follow-ups. Disclaimer texts and contact block are module constants in `telegram_handler.py` — tune wording/phone numbers there, not in the prompt.
 - Escalation: fires when `conf_level in _ESCALATE_LEVELS` (currently `{LOW, NONE}`). Fire-and-forget `log_escalation()` (reason prefixed `CONF:<level> | <preview>`) + `_notify_admins_escalation()` sending user question + bot response preview to all admins. To narrow the trigger (e.g., NONE only) edit the frozenset; to widen (e.g., MED too) extend it.
-- Admin PDF upload: download → read page count (PyMuPDF, under `_pdf_parse_lock`) → extract → chunk → hard-block if `len(chunks) > _MAX_CHUNKS` (600, rejects before embedding spend) → optional contextualization (`contextual_embeddings.enabled` in config.yaml, default false) → embed → versioned upsert → sweep stale versions. Distinct error branches: scanned PDF, empty extraction, chunk overflow, Qdrant quota (`UnexpectedResponse` with status 403/507 or body containing "quota"/"storage") → "Qdrant skladište je puno" message, generic fallback. Success message appends a soft page-count warning when `page_count > _PAGE_WARN_THRESHOLD` (50). Thresholds are module constants near `_MAX_PDF_SIZE_MB` — tune there.
+- Admin PDF upload: download → read page count (PyMuPDF, under `_pdf_parse_lock`) → extract → chunk → hard-block if `len(chunks) > _MAX_CHUNKS` (600, rejects before embedding spend) → optional contextualization (`contextual_embeddings.enabled` in config.yaml, default false) → embed → versioned upsert → sweep stale versions. Distinct error branches: scanned PDF, empty extraction, chunk overflow, Qdrant quota (`UnexpectedResponse` with status 403/507 or body containing "quota"/"storage") → "Qdrant skladište je puno" message, generic fallback. Success message appends a soft page-count warning when `page_count > _PAGE_WARN_THRESHOLD` (35). Thresholds are module constants near `_MAX_PDF_SIZE_MB` — tune there.
 - `/stats [days]` — admin analytics.
 - `/pitanja [days]` — admin-only. Lists every user question from the last N days (default 7, max 90) as `• <pitanje> (<ime or ID ...>)`. Uses `_split_html` for long lists. Questions truncated at `_QUESTION_PREVIEW_MAX` (200 chars). Also sent automatically every Monday 09:00 Europe/Belgrade by `_weekly_questions_job` (registered via `JobQueue.run_daily`, `days=(0,)`). After replying, it also injects the digest as a plain-text assistant turn into `_chat_history` (`_format_questions_digest_plain`) so admin follow-ups like "sumiraj top pitanja" can analyze it without re-querying — the system prompt has a matching out-of-scope exception that ends such answers with `[CONF:NA]`.
 - Markdown → HTML conversion. `_split_html` splits at 4096 chars respecting HTML tag boundaries, cutting with 64-char headroom so appended closing tags can't push a chunk over Telegram's hard limit. `_send_long` substitutes a fallback sentence for empty text (`reply_text("")` raises).
@@ -96,16 +97,16 @@ Two entry points: `bot.py` (Telegram bot + health server + Qdrant keepalive) and
 - SQLite with WAL mode at `data/analytics.db`. Fire-and-forget query logging.
 - Timestamp cutoffs MUST use `_sql_ts()` (`YYYY-MM-DD HH:MM:SS`, UTC) — `created_at` is stored in SQLite `CURRENT_TIMESTAMP` format, and `isoformat()` strings compare incorrectly against it.
 - `answered_count` = questions − escalations (escalated queries also get replies; counting both double-counts in the split).
-- `get_stats(days)` returns: question_count, unique_users, escalation_count, recent_escalations (last 5, newest first with timestamps), avg_response_time, week-over-week change.
+- `get_stats(days)` returns: question_count, unique_users, escalation_count, recent_escalations (last 5, newest first, each `{question, conf, created_at}` — the user's QUESTION plus the parsed `CONF:<level>` tag; the reason's answer-preview is deliberately not displayed), avg_response_time, week-over-week change.
 - `get_recent_questions(days)` returns list of `{chat_id, user_message, created_at}` for the last N days, ordered ASC. Powers `/pitanja` and the weekly questions job.
-- `log_escalation()` fires from telegram_handler when the LLM emits `[CONF:LOW]` or `[CONF:NONE]`. Logs to `escalations` table with reason `CONF:<level> | <preview>` (truncated to 50 chars). Notifies all admins via Telegram with user question + bot response preview (500 chars). `get_stats().escalation_count` aggregates LOW + NONE together — split by parsing the `CONF:` prefix in `reason` if a breakdown becomes useful.
+- `log_escalation()` fires from telegram_handler when the LLM emits `[CONF:LOW]` or `[CONF:NONE]`. Logs to `escalations` table: `user_message` = the question, `reason` = `CONF:<level> | <answer preview>` (50 chars of the bot's REPLY — audit only, not shown in /stats). Notifies all admins via Telegram with user question (1000 chars) + bot response preview (500 chars). `get_stats().escalation_count` aggregates LOW + NONE together — split by parsing the `CONF:` prefix in `reason` if a breakdown becomes useful.
 - `update_daily_stats()` exists but is not wired up — dead code. `get_stats()` queries live, making it unnecessary at current volume.
 
 ### Qdrant Keep-alive (`src/qdrant_keepalive.py`)
 - Pings Qdrant every 6 hours to prevent free-tier cluster hibernation.
 
 ### Health Server (`bot.py`)
-- aiohttp server on `:8080/health`. **Deep check**: probes Qdrant (`get_collections()`) + Cohere (`models.list(page_size=1)` — free metadata call, `check_api_key()` is deprecated since cohere 5.0), each 3s timeout. Returns `{"status": "ok"|"degraded", "services": {qdrant: {ok, info}, cohere: {ok, info}}}` — HTTP **200** if both OK, **503** if either fails. Result cached `_HEALTH_TTL_SECONDS` (60s) so the Dockerfile `HEALTHCHECK` (every 30s) doesn't hammer upstream APIs. Consumed by Docker healthcheck + UptimeRobot.
+- aiohttp server on `:8080/health`. **Deep check**: probes Qdrant (`get_collections()`) + Cohere (`models.list(page_size=1)` — free metadata call, `check_api_key()` is deprecated since cohere 5.0), each 5s timeout. Returns `{"status": "ok"|"degraded", "services": {qdrant: {ok, info}, cohere: {ok, info}}}` — HTTP **200** if both OK, **503** if either fails. Result cached `_HEALTH_TTL_SECONDS` (60s) so the Dockerfile `HEALTHCHECK` (every 30s) doesn't hammer upstream APIs. Consumed by Docker healthcheck + UptimeRobot.
 - `bot.py` imports `_client` from `vector_store` and `embeddings` for the probes, and registers a log filter dropping `aiohttp.server` `BadHttpMessage` tracebacks — Mirai-style scanners hit `:8080` with malformed CGI exploits; the parser rejects them, no actionable signal, just noise.
 
 ## Deployment
@@ -121,7 +122,9 @@ Two entry points: `bot.py` (Telegram bot + health server + Qdrant keepalive) and
 - Hardening: UFW (allow 22 + 8080), fail2ban (sshd jail), unattended-upgrades, SSH password auth off, TZ Europe/Belgrade.
 - `.env` at `/opt/mari-mar-bot/.env` (chmod 600, gitignored — bot reads only ANTHROPIC/COHERE/QDRANT_URL/QDRANT_API_KEY/TELEGRAM_BOT_TOKEN). Rotate keys → `docker compose restart bot`.
 - Backups: daily cron `tar` of `data/` → `/var/backups/mari-mar-bot/data-YYYY-MM-DD.tar.gz` (7-day retention, `/usr/local/bin/mari-mar-bot-backup.sh` + `/etc/cron.d/mari-mar-bot-backup`). Hetzner Cloud Backups disabled by client cost decision — the cron tar is the compensation; intentional, not oversight.
-- **Update procedure: `./scripts/deploy.sh`** from the dev laptop (pre-flight checks local HEAD == origin/main, then ssh git pull --ff-only + `docker compose up -d --build` + health verify). Rollback: `ssh deploy@server "cd /opt/mari-mar-bot && git checkout <sha> && docker compose up -d --build"`. PDFs are NOT in the repo — re-upload via Telegram admin handler.
+- **Update procedure: merge to `main`** → `.github/workflows/ci-cd.yml` tests, rehearses, then SSHes to `scripts/server-deploy.sh` (installed as a copy at `/home/deploy/bin/mari-mar-deploy`; re-`scp` after changing it). It builds and preflights while the old bot runs, swaps, verifies `/health` + polling, and restores the old image on failure. Rollback: Actions → CI/CD → Run workflow with a SHA. **Never `git checkout <old sha>` on the server** — commits that track `data/acl.json` would overwrite the live ACL; the script refuses them. PDFs are NOT in the repo — re-upload via Telegram admin handler.
+- Actions logs are public: deploy output must never include bot logs (they go to `~/mari-mar-deploy.log` on the server).
+- `constraints.txt` pins all library versions; upgrade a library by changing it there.
 - `./scripts/sync-data.sh <files>` migrates runtime state from local `data/` to prod: plain JSON (acl.json, invites.json) transfer with no downtime; `.db` files use Python `sqlite3.backup` snapshot + atomic swap with bot stopped (~5s). Both scripts honor `MARI_MAR_BOT_SERVER` env override.
 - Monitoring: UptimeRobot HTTP monitor on `:8080/health` (5-min interval, Telegram alert contact).
 - Full ops detail (troubleshooting, restore, key rotation, offboarding) → `docs/RUNBOOK.md`. Client-facing prereq docs → `docs/CLIENT_PREREQUISITES_*.md` (Hetzner doc appendix has the deployment status table + backlog).
@@ -134,7 +137,7 @@ Two entry points: `bot.py` (Telegram bot + health server + Qdrant keepalive) and
 
 ## Key Constraints
 
-- **2GB VPS**: no torch, no heavy ML. PyMuPDF chosen over unstructured/docling/marker.
+- **4GB VPS (CPX22)**: no torch, no heavy ML. PyMuPDF chosen over unstructured/docling/marker.
 - **Serbian language**: all UX in Serbian. Cyrillic↔Latin via cyrtranslit. Cohere embed-v4.0 for multilingual.
 - **No framework**: raw Anthropic SDK. Claude's native server tools (`web_search_20260209` + auto-injected `code_execution`) require direct SDK usage.
 - `langchain-text-splitters` is the sole LangChain dep (MarkdownHeaderTextSplitter + RecursiveCharacterTextSplitter only).
@@ -146,13 +149,14 @@ Two entry points: `bot.py` (Telegram bot + health server + Qdrant keepalive) and
 - `tests/test_html_splitting.py`: `_split_html` tag-boundary splitting, `_md_to_html` conversion.
 - `tests/test_chunking.py`: chunk_markdown contract (breadcrumbs, embedding_text, parent_text, size limits, transliteration).
 - `tests/test_acl.py`: ACL persistence, seed-from-config, add/remove users and admins.
-- `tests/test_vector_store.py`: `delete_by_filename` filter construction, no-match silent behavior, delete-then-upsert replacement flow, `list_documents` aggregation and pagination.
+- `tests/test_vector_store.py`: legacy `delete_by_filename` filter construction, no-match silent behavior, delete-then-upsert flow, `list_documents` aggregation and pagination. NOTE: `delete_stale_versions`/`delete_upload_version` filter construction has no direct tests (covered only via mocks in test_document_handler).
 - `tests/test_tools_used.py`: `tools_used` annotation — verifies tool metadata lands in chat history but never in Telegram reply, annotation format, no-tools edge case.
-- `tests/test_document_handler.py`: path traversal sanitization, safe filename in delete, page-count warning suffix, chunk-overflow hard block (asserts embed/upsert not called), Qdrant quota branch vs generic Qdrant error fallthrough. Thresholds referenced via `telegram_handler._MAX_CHUNKS` / `_PAGE_WARN_THRESHOLD` so tests track constant changes.
+- `tests/test_document_handler.py`: path traversal sanitization, safe filename + version tag in stale-sweep, page-count warning suffix, chunk-overflow hard block (asserts embed/upsert not called), Qdrant quota branch vs generic error fallthrough, partial-upload cleanup on upsert failure (sweep fires, stale-delete doesn't, cleanup failure doesn't mask the original error). Thresholds referenced via `telegram_handler._MAX_CHUNKS` / `_PAGE_WARN_THRESHOLD` so tests track constant changes.
 - `tests/test_invites.py`: invite token store + registration store — create, consume, expiry, double-consume, persistence, load, list_pending, used-entry pruning, registration CRUD, duplicate blocking, TTL pruning, backward compat.
 - `tests/test_questions_digest.py`: `get_recent_questions` window filtering, `_format_questions_digest` (HTML escape, truncation, named/unknown users), `_format_questions_digest_plain` (no HTML), `pitanja_handler` chat-history injection (default days, no injection on fetch error).
 - `tests/test_progress_status.py`: status↔tool mapping, no-internet-wording guard, `on_progress` invocation + error resilience, status message lifecycle (sent → edited → deleted, deleted on agent failure, answer survives status-send failure), 30s rotation fires on long silent calls and never on fast queries.
 - `tests/test_history_trim.py`: trimmed history never starts with an assistant turn.
+- `tests/test_stats_escalations.py`: `/stats` recent escalations expose the user's question (not the answer preview embedded in `reason`), CONF tag parsing, 60-char truncation in `_format_stats`.
 
 ## Known Issues
 
