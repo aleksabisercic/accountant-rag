@@ -72,7 +72,9 @@ print('  snapshot: data/$f.export')
   done
   # If any swap step fails, always bring the bot back up (on the old DB) before
   # surfacing the error — never leave prod stopped after a half-done migration.
+  # The lock is server-deploy.sh's: a deploy must not start the bot mid-swap.
   ssh "$SERVER" "cd $REPO_PATH && \
+    exec 9>.git/deploy.lock && flock -w 600 9 && \
     docker compose stop bot && \
     { ${SWAP_CMDS}true; } || { echo 'SWAP FAILED — restarting bot on previous data'; docker compose start bot; exit 1; } && \
     docker compose start bot && \
