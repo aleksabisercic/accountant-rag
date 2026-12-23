@@ -11,7 +11,8 @@
 #   restrict,command="/home/deploy/bin/mari-mar-deploy" ssh-ed25519 ...
 #
 # Output is shown in PUBLIC GitHub Actions logs. Bot logs can hold client
-# questions, so they go to $LOG on the server and never to stdout.
+# questions and docker compose quotes .env in its errors, so bot logs and all of
+# stderr go to $LOG on the server; only say and die reach the caller.
 
 set -euo pipefail
 
@@ -20,6 +21,8 @@ HEALTH_URL="${HEALTH_URL:-http://localhost:8080/health}"
 # /health caches a failed probe for 60s, so allow time for a second one.
 VERIFY_TIMEOUT="${VERIFY_TIMEOUT:-150}"
 LOG="${LOG:-$HOME/mari-mar-deploy.log}"
+
+exec 2>>"$LOG"
 
 # A dropped SSH connection must not stop the script between swap and verify.
 trap '' HUP PIPE
@@ -54,7 +57,8 @@ unsafe=$(git ls-tree -r --name-only "$sha" -- .env data \
   | grep -vE '^data/(assets/|[a-z]+\.example\.json$)' || true)
 [ -z "$unsafe" ] || die "commit tracks live runtime files: ${unsafe//$'\n'/, }"
 
-image=$(docker compose config --images)
+image=$(docker compose config --images) \
+  || die "cannot read docker-compose.yml or .env (details in the server log)"
 container() { docker compose ps --all --quiet bot; }
 
 swap_to() { # <sha> <image>
@@ -81,7 +85,7 @@ verify() {
 
 say "Building (the live bot keeps running)"
 # Build from the commit itself: the working tree is mounted into the live bot.
-git archive "$sha" | docker build --quiet -t "$image:$sha" - >>"$LOG" 2>&1 \
+git archive "$sha" | docker build --quiet --label "mari-mar-deploy=$image" -t "$image:$sha" - >>"$LOG" 2>&1 \
   || die "image build; live bot untouched"
 
 say "Preflight: loading the bot with the production settings, offline"
@@ -103,6 +107,8 @@ if swap_to "$sha" "$image:$sha" && verify; then
   # Keep this image and the previous one; drop older ones.
   { docker images --format '{{.Tag}}' "$image" | grep -E '^[0-9a-f]{40}$' | grep -vx "$sha" || true; } \
     | while read -r tag; do docker rmi "$image:$tag" >>"$LOG" 2>&1 || true; done
+  # An image that lost its last tag still takes up disk space.
+  docker image prune --force --filter "label=mari-mar-deploy=$image" >>"$LOG" 2>&1 || true
   say "OK: ${sha:0:7} is live and healthy"
   exit 0
 fi
