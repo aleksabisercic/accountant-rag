@@ -1,6 +1,7 @@
 agent:
   model: claude-sonnet-5-6
   max_tool_rounds: 6
+  max_concurrent_runs: 5  # Questions answered at once across all chats (at least 1)
   max_tokens: 8192
   effort: medium          # low | medium | high | xhigh | max (omit = API default, medium on Sonnet 5.6)
 

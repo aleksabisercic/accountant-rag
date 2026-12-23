@@ -13,6 +13,7 @@ from telegram import (
     BotCommand,
     BotCommandScopeChat,
     BotCommandScopeDefault,
+    Document,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputProfilePhotoStatic,
@@ -40,6 +41,7 @@ from src.config import CONFIG, TELEGRAM_BOT_TOKEN
 from src.embeddings import embed_documents
 from src.contextualizer import contextualize_chunks
 from src.pdf_loader import ScannedPDFError, process_single_pdf_with_doc
+from src.update_processor import PerChatUpdateProcessor
 from src.vector_store import delete_stale_versions, delete_upload_version, upsert_chunks
 
 logger = logging.getLogger(__name__)
@@ -56,6 +58,9 @@ _MAX_PDF_SIZE_MB = CONFIG["telegram"].get("max_pdf_size_mb", 20)
 _PAGE_WARN_THRESHOLD = 35
 _MAX_CHUNKS = 600
 _INACTIVE_TTL_S = CONFIG["telegram"].get("inactive_ttl_minutes", 60) * 60  # seconds
+# Updates in flight, including those waiting for their chat's turn. Generous on
+# purpose: expensive work has its own limits (_agent_slots, _upload_lock).
+_MAX_CONCURRENT_UPDATES = 256
 
 # Confidence sentinel emitted by the LLM at end of every response.
 # Stripped before sending to user; system appends the matching disclaimer below.
@@ -177,9 +182,14 @@ def _spawn(coro) -> asyncio.Task:
     return task
 
 
-# PyMuPDF is not thread-safe — concurrent admin uploads must not parse PDFs
-# in parallel worker threads (risk of interpreter crash).
-_pdf_parse_lock = asyncio.Lock()
+# One PDF upload at a time, across all chats:
+# - each upload sweeps every other version of its filename, so two parallel
+#   uploads of the same file would delete each other and lose the document;
+# - PyMuPDF is not thread-safe (risk of interpreter crash).
+_upload_lock = asyncio.Lock()
+
+# Chats run in parallel — cap simultaneous agent runs to respect API rate limits.
+_agent_slots = asyncio.Semaphore(CONFIG["agent"].get("max_concurrent_runs", 5))
 
 # Registration form state (in-memory, lost on restart — acceptable)
 _REG_ASK_NAME = "ask_name"
@@ -1131,7 +1141,8 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     t0 = time.monotonic()
     try:
         messages = list(_chat_history[chat_id])
-        result: AgentResponse = await agent_run(messages, on_progress=on_progress)
+        async with _agent_slots:
+            result: AgentResponse = await agent_run(messages, on_progress=on_progress)
 
         reply, conf_level = _apply_disclaimer(result.text)
         clean_text = _strip_sentinel(result.text)
@@ -1215,7 +1226,15 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         return
 
     await update.message.reply_text(f"⏳ Obrađujem {doc.file_name}...")
+    async with _upload_lock:
+        await _index_pdf(update, context, doc)
 
+
+async def _index_pdf(
+    update: Update, context: ContextTypes.DEFAULT_TYPE, doc: Document
+) -> None:
+    """Download, parse, embed and index one PDF. Caller must hold _upload_lock."""
+    chat_id = update.effective_chat.id
     try:
         file = await context.bot.get_file(doc.file_id)
         safe_name = Path(doc.file_name).name
@@ -1225,20 +1244,16 @@ async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 
         # PDF parsing is CPU-bound — run it off the event loop so the bot
         # keeps answering messages and health checks during large uploads.
-        # PyMuPDF is not thread-safe, so concurrent uploads must not parse
-        # in parallel threads — serialize via the module-level lock.
         def _read_page_count() -> int:
             with pymupdf.open(pdf_path) as _pdf:
                 return _pdf.page_count
 
-        async with _pdf_parse_lock:
-            page_count = await asyncio.to_thread(_read_page_count)
+        page_count = await asyncio.to_thread(_read_page_count)
 
         try:
-            async with _pdf_parse_lock:
-                full_doc, chunks = await asyncio.to_thread(
-                    process_single_pdf_with_doc, pdf_path
-                )
+            full_doc, chunks = await asyncio.to_thread(
+                process_single_pdf_with_doc, pdf_path
+            )
         except ScannedPDFError:
             await update.message.reply_text(
                 f"❌ {safe_name} — skenirani PDF, potreban je tekstualni PDF"
@@ -1523,7 +1538,13 @@ async def _post_init(app: Application) -> None:
 
 
 def build_app() -> Application:
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(_post_init).build()
+    app = (
+        Application.builder()
+        .token(TELEGRAM_BOT_TOKEN)
+        .post_init(_post_init)
+        .concurrent_updates(PerChatUpdateProcessor(_MAX_CONCURRENT_UPDATES))
+        .build()
+    )
     acl.load()
     invites.load()
     app.add_handler(CommandHandler("start", start_handler))
